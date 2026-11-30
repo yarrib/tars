@@ -11,3 +11,4 @@ venv/
 data/
 .vercel/
 .env*
+*.whl
