@@ -93,3 +93,23 @@ class AnthropicLLM:
         if resp.stop_reason == "refusal" or resp.parsed_output is None:
             raise RuntimeError(f"structured call returned no output ({resp.stop_reason})")
         return resp.parsed_output
+
+
+class LazyLLM:
+    """Builds the real client on first use, so importing the app (as a
+    serverless cold start does) never needs API credentials."""
+
+    def __init__(self, settings: Settings):
+        self.s = settings
+        self._llm: AnthropicLLM | None = None
+
+    def _get(self) -> AnthropicLLM:
+        if self._llm is None:
+            self._llm = AnthropicLLM(self.s)
+        return self._llm
+
+    def turn(self, **kw: Any) -> TurnResult:
+        return self._get().turn(**kw)
+
+    def structured(self, **kw: Any) -> Any:
+        return self._get().structured(**kw)

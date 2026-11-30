@@ -9,3 +9,5 @@ build/
 .venv/
 venv/
 data/
+.vercel/
+.env*

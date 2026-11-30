@@ -1,7 +1,8 @@
-"""SQLite storage.
+"""Storage: Postgres (Neon) in production, SQLite locally.
 
-One file, no ORM. Every table is small and single-user, so plain SQL keeps
-the moving parts obvious. Rows come back as dicts.
+No ORM. Every table is small and single-user, so plain SQL keeps the moving
+parts obvious. Timestamps are ISO-8601 UTC strings, which sort correctly as
+text on both backends. Rows come back as dicts.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS threads (
     status        TEXT NOT NULL DEFAULT 'active',  -- active | paused | done
     cadence_hours REAL,                     -- NULL = run only on demand
     next_run_at   TEXT,
+    claimed_until TEXT,                     -- run lease; see DB.claim
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL
 );
@@ -122,11 +124,27 @@ def now() -> datetime:
 
 
 def iso(dt: datetime | None = None) -> str:
-    return (dt or now()).isoformat(timespec="seconds")
+    return (dt or now()).isoformat(timespec="microseconds")
 
 
 def parse_iso(s: str | None) -> datetime | None:
     return datetime.fromisoformat(s) if s else None
+
+
+def _pg_errors() -> tuple[type[Exception], ...]:
+    try:
+        import psycopg
+    except ImportError:
+        return ()
+    return (psycopg.Error,)
+
+
+def _is_disconnect(e: Exception) -> bool:
+    try:
+        import psycopg
+    except ImportError:
+        return False
+    return isinstance(e, (psycopg.OperationalError, psycopg.InterfaceError))
 
 
 def new_id(prefix: str) -> str:
@@ -134,26 +152,63 @@ def new_id(prefix: str) -> str:
 
 
 class DB:
-    """Thread-safe-enough wrapper: one connection, one lock.
+    """Storage on Postgres (Neon, in production) or SQLite (local dev, tests).
 
-    The scheduler runs agent loops in worker threads; every DB touch is
-    short, so a single serialized connection is simpler than a pool.
+    Pass a ``postgres://`` URL for Postgres; anything else is a SQLite path.
+    SQL in this codebase is written once, with ``?`` placeholders, and
+    translated for Postgres. One connection guarded by one lock: every query
+    is short, and a serverless instance serves one user.
     """
 
-    def __init__(self, path: str | Path):
-        self.path = str(path)
-        if self.path != ":memory:":
-            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA foreign_keys = ON")
-        self._conn.execute("PRAGMA journal_mode = WAL")
+    def __init__(self, url: str | Path):
+        self.url = str(url)
+        self.pg = self.url.startswith(("postgres://", "postgresql://"))
         self._lock = threading.RLock()
+        self._conn: Any = None
+        self._connect()
+        with self.tx() as c:
+            if self.pg:
+                c.execute(SCHEMA.replace(" REAL", " DOUBLE PRECISION"))
+            else:
+                c.executescript(SCHEMA)
+
+    def _connect(self) -> None:
+        if self.pg:
+            import psycopg
+            from psycopg.rows import dict_row
+
+            self._conn = psycopg.connect(self.url, row_factory=dict_row)
+        else:
+            if self.url != ":memory:":
+                Path(self.url).parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(self.url, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA foreign_keys = ON")
+            self._conn.execute("PRAGMA journal_mode = WAL")
+
+    def _sql(self, sql: str) -> str:
+        return sql.replace("%", "%%").replace("?", "%s") if self.pg else sql
+
+    def _run(self, fn: Any) -> Any:
+        """Run fn(conn) in a transaction; on Postgres, reconnect once if the
+        pooled connection was dropped while the function instance slept."""
         with self._lock:
-            self._conn.executescript(SCHEMA)
+            for attempt in (0, 1):
+                try:
+                    out = fn(self._conn)
+                    self._conn.commit()
+                    return out
+                except Exception as e:
+                    # The connection may already be dead; rolling back is best-effort.
+                    with suppress(sqlite3.Error, OSError, *_pg_errors()):
+                        self._conn.rollback()
+                    if self.pg and attempt == 0 and _is_disconnect(e):
+                        self._connect()
+                        continue
+                    raise
 
     @contextmanager
-    def tx(self) -> Iterator[sqlite3.Connection]:
+    def tx(self) -> Iterator[Any]:
         with self._lock:
             try:
                 yield self._conn
@@ -163,17 +218,22 @@ class DB:
                 raise
 
     def all(self, sql: str, *args: Any) -> list[dict]:
-        with self._lock:
-            return [dict(r) for r in self._conn.execute(sql, args).fetchall()]
+        q = self._sql(sql)
+        return self._run(lambda c: [dict(r) for r in c.execute(q, args).fetchall()])
 
     def one(self, sql: str, *args: Any) -> dict | None:
-        with self._lock:
-            row = self._conn.execute(sql, args).fetchone()
+        q = self._sql(sql)
+
+        def go(c: Any) -> dict | None:
+            row = c.execute(q, args).fetchone()
             return dict(row) if row else None
 
-    def exec(self, sql: str, *args: Any) -> None:
-        with self.tx() as c:
-            c.execute(sql, args)
+        return self._run(go)
+
+    def exec(self, sql: str, *args: Any) -> int:
+        """Execute a statement; returns the affected row count."""
+        q = self._sql(sql)
+        return self._run(lambda c: c.execute(q, args).rowcount)
 
     def insert(self, table: str, row: dict) -> dict:
         cols = ", ".join(row)
@@ -186,6 +246,25 @@ class DB:
             return
         sets = ", ".join(f"{k} = ?" for k in fields)
         self.exec(f"UPDATE {table} SET {sets} WHERE id = ?", *fields.values(), id_)
+
+    # -- run leases -----------------------------------------------------
+
+    def claim(self, thread_id: str, seconds: float) -> bool:
+        """Take a lease on a thread so overlapping cron ticks, a "look now"
+        tap, or a second instance can't run it twice at once."""
+        t = now()
+        return self.exec(
+            "UPDATE threads SET claimed_until = ? WHERE id = ? "
+            "AND (claimed_until IS NULL OR claimed_until < ?)",
+            iso(t + timedelta(seconds=seconds)), thread_id, iso(t),
+        ) == 1
+
+    def release(self, thread_id: str) -> None:
+        self.exec("UPDATE threads SET claimed_until = NULL WHERE id = ?", thread_id)
+
+    def is_claimed(self, thread_id: str) -> bool:
+        r = self.one("SELECT claimed_until FROM threads WHERE id = ?", thread_id)
+        return bool(r and r["claimed_until"] and r["claimed_until"] > iso())
 
     # -- threads --------------------------------------------------------
 
@@ -216,8 +295,9 @@ class DB:
     def due_threads(self, at: datetime | None = None) -> list[dict]:
         return self.all(
             "SELECT * FROM threads WHERE status = 'active' AND next_run_at IS NOT NULL "
-            "AND next_run_at <= ? ORDER BY next_run_at",
-            iso(at),
+            "AND next_run_at <= ? AND (claimed_until IS NULL OR claimed_until < ?) "
+            "ORDER BY next_run_at",
+            iso(at), iso(at),
         )
 
     def schedule_next(self, thread: dict, hours: float | None = None) -> None:

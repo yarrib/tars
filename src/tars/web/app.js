@@ -25,6 +25,14 @@ async function api(path, opts = {}) {
   return res.json();
 }
 
+// Start a run without waiting on it: on serverless hosting the run lives
+// inside this request and can take minutes. The UI polls instead.
+function startRun(threadId) {
+  api(`/threads/${threadId}/run`, { method: "POST" }).catch(() => {}).finally(() => {
+    if (location.hash === `#/t/${threadId}`) route();
+  });
+}
+
 function toast(msg) {
   const t = document.createElement("div");
   t.className = "toast"; t.textContent = msg; t.setAttribute("role", "status");
@@ -200,6 +208,7 @@ async function inboxView() {
   view.querySelectorAll("[data-answer]").forEach((form) => form.addEventListener("submit", async (e) => {
     e.preventDefault();
     await api(`/threads/${form.dataset.answer}/messages`, { method: "POST", body: { body: form.body.value } });
+    startRun(form.dataset.answer);
     toast("Got it — tars will pick it up"); route();
   }));
 }
@@ -231,12 +240,14 @@ async function threadsView() {
     btn.disabled = true; $("#composeHint").textContent = "Figuring out what you mean…";
     try {
       const t = await api("/threads", { method: "POST", body: { request: e.target.request.value } });
+      startRun(t.id);
       location.hash = `#/t/${t.id}`;
     } catch (err) { toast(err.message); btn.disabled = false; $("#composeHint").textContent = ""; }
   });
 }
 
 let threadTab = "finds";
+let threadPoll;
 async function threadView(id) {
   const d = await api(`/threads/${id}`);
   const t = d.thread;
@@ -293,14 +304,24 @@ async function threadView(id) {
     <section>${body[threadTab]()}</section>
   `;
 
+  clearTimeout(threadPoll);
+  const poll = () => {
+    if (location.hash !== `#/t/${id}`) return;
+    // Don't re-render under someone who is typing.
+    if (view.contains(document.activeElement) && document.activeElement.matches("input, textarea")) threadPoll = setTimeout(poll, 8000);
+    else threadView(id);
+  };
+  if (d.running) threadPoll = setTimeout(poll, 8000);
+
   view.querySelectorAll("[data-ttab]").forEach((b) => b.addEventListener("click", () => { threadTab = b.dataset.ttab; threadView(id); }));
-  $("#runNow").addEventListener("click", async () => { await api(`/threads/${id}/run`, { method: "POST" }); toast("tars is on it"); setTimeout(() => threadView(id), 800); });
+  $("#runNow").addEventListener("click", () => { startRun(id); toast("tars is on it"); setTimeout(() => threadView(id), 1500); });
   $("#toggle").addEventListener("click", async () => { await api(`/threads/${id}`, { method: "PATCH", body: { status: t.status === "active" ? "paused" : "active" } }); threadView(id); });
   $("#del").addEventListener("click", async () => { if (confirm("Delete this thread and its finds?")) { await api(`/threads/${id}`, { method: "DELETE" }); location.hash = "#/threads"; } });
   $("#cadence")?.addEventListener("change", async (e) => { await api(`/threads/${id}`, { method: "PATCH", body: { cadence_hours: +e.target.value } }); toast("Cadence updated"); });
   $("#say")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     await api(`/threads/${id}/messages`, { method: "POST", body: { body: e.target.body.value } });
+    startRun(id);
     toast("tars will take that into account"); threadView(id);
   });
 }

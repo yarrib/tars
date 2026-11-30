@@ -37,7 +37,7 @@ def new(request: str) -> None:
     from tars.llm import AnthropicLLM
 
     s = Settings.from_env()
-    t = run_intake(DB(s.db_path), AnthropicLLM(s), s, request)
+    t = run_intake(DB(s.database_url), AnthropicLLM(s), s, request)
     click.echo(json.dumps(t, indent=2))
 
 
@@ -50,7 +50,7 @@ def run(thread_id: str) -> None:
     from tars.llm import AnthropicLLM
 
     s = Settings.from_env()
-    r = run_thread(DB(s.db_path), AnthropicLLM(s), s, thread_id, "manual")
+    r = run_thread(DB(s.database_url), AnthropicLLM(s), s, thread_id, "manual")
     click.echo(json.dumps(r, indent=2))
 
 
@@ -60,7 +60,7 @@ def list_threads() -> None:
     from tars.db import DB
 
     s = Settings.from_env()
-    for t in DB(s.db_path).all("SELECT id, status, kind, title, next_run_at FROM threads"):
+    for t in DB(s.database_url).all("SELECT id, status, kind, title, next_run_at FROM threads"):
         click.echo(f"{t['id']}  {t['status']:<7} {t['kind']:<8} {t['title']}  next={t['next_run_at']}")
 
 

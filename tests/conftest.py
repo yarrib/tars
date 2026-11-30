@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
@@ -50,12 +51,26 @@ class FakeLLM:
 
 @pytest.fixture
 def settings() -> Settings:
-    return Settings(db_path=":memory:", min_cadence_hours=4.0, auto_accept_confidence=0.8)
+    return Settings(database_url=":memory:", min_cadence_hours=4.0, auto_accept_confidence=0.8,
+                    run_budget_seconds=60.0)
 
 
-@pytest.fixture
-def db() -> DB:
-    return DB(":memory:")
+PG_URL = os.environ.get("TARS_TEST_DATABASE_URL")
+TABLES = ["signals", "messages", "prefs", "price_points", "findings", "runs", "threads"]
+
+
+@pytest.fixture(params=["sqlite"] + (["postgres"] if PG_URL else []))
+def db(request) -> DB:
+    """Every test runs on SQLite, and also on Postgres when
+    TARS_TEST_DATABASE_URL points at a scratch database."""
+    if request.param == "sqlite":
+        return DB(":memory:")
+    import psycopg
+
+    with psycopg.connect(PG_URL, autocommit=True) as c:
+        for t in TABLES:
+            c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
+    return DB(PG_URL)
 
 
 @pytest.fixture

@@ -15,6 +15,7 @@ dependencies = [
   "uvicorn>=0.29",
   "pydantic>=2.4",
   "click>=8.1",
+  "psycopg[binary]>=3.2",
 ]
 
 [project.optional-dependencies]
@@ -30,6 +31,9 @@ tars = "tars.cli:cli"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tars"]
+
+[tool.vercel]
+entrypoint = "main:app"
 
 [tool.ruff]
 line-length = 100

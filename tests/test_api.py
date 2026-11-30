@@ -13,7 +13,7 @@ def client(db):
     llm = FakeLLM(structured_out={"Intake": Intake(
         title="Bench", kind="project", domain="woodworking", goal="g", cadence_hours=None,
         stated_prefs=[], inferred_prefs=[], questions=["How wide is the nook?"], plan="- a")})
-    app = create_app(Settings(db_path=":memory:"), db=db, llm=llm, run_scheduler=False)
+    app = create_app(Settings(database_url=":memory:"), db=db, llm=llm, run_scheduler=False)
     with TestClient(app) as c:
         yield c
 
@@ -56,7 +56,7 @@ def test_pref_endpoints(client):
 
 
 def test_auth_required_when_token_set(db):
-    app = create_app(Settings(db_path=":memory:", token="s3cret"), db=db, llm=FakeLLM(),
+    app = create_app(Settings(database_url=":memory:", token="s3cret"), db=db, llm=FakeLLM(),
                      run_scheduler=False)
     with TestClient(app) as c:
         assert c.get("/api/threads").status_code == 401

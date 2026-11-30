@@ -14,10 +14,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from tars import taste
+from tars.agent import run_thread
 from tars.db import DB, iso, new_id, now
 from tars.intake import run_intake
-from tars.llm import LLM, AnthropicLLM
-from tars.scheduler import Scheduler
+from tars.llm import LLM, LazyLLM
+from tars.scheduler import Scheduler, tick_once
 from tars.settings import Settings
 
 WEB_DIR = Path(__file__).parent / "web"
@@ -59,11 +60,19 @@ def create_app(
     settings: Settings | None = None,
     db: DB | None = None,
     llm: LLM | None = None,
-    run_scheduler: bool = True,
+    run_scheduler: bool | None = None,
 ) -> FastAPI:
+    """Build the app.
+
+    Long-lived process (``tars serve``): a background scheduler runs threads.
+    Serverless (Vercel): no background work survives a response, so cron
+    calls ``/api/cron/tick`` and "look now" runs inside its own request.
+    """
     settings = settings or Settings.from_env()
-    db = db or DB(settings.db_path)
-    llm = llm or AnthropicLLM(settings)
+    db = db or DB(settings.database_url)
+    llm = llm or LazyLLM(settings)
+    if run_scheduler is None:
+        run_scheduler = not settings.serverless
     sched = Scheduler(db, llm, settings)
 
     @asynccontextmanager
@@ -92,6 +101,13 @@ def create_app(
     def kick(thread_id: str, trigger: str) -> None:
         if run_scheduler:
             sched.launch(thread_id, trigger)
+        else:
+            # Serverless: due now; the client asks for /run, cron is the backstop.
+            db.update_thread(thread_id, next_run_at=iso())
+
+    def running_ids() -> list[str]:
+        rows = db.all("SELECT id FROM threads WHERE claimed_until > ?", iso())
+        return sorted({r["id"] for r in rows} | sched.in_flight)
 
     api = APIRouter(dependencies=[Depends(auth)])
 
@@ -146,7 +162,7 @@ def create_app(
         t = get_thread(thread_id)
         return {
             "thread": t,
-            "running": thread_id in sched.in_flight,
+            "running": thread_id in sched.in_flight or db.is_claimed(thread_id),
             "findings": db.all(
                 "SELECT * FROM findings WHERE thread_id = ? ORDER BY created_at DESC", thread_id
             ),
@@ -180,10 +196,13 @@ def create_app(
         return {"ok": True}
 
     @api.post("/threads/{thread_id}/run")
-    def run_now(thread_id: str) -> dict:
+    async def run_now(thread_id: str) -> dict:
         get_thread(thread_id)
-        started = sched.launch(thread_id, "manual") if run_scheduler else False
-        return {"started": started}
+        if run_scheduler:
+            return {"started": sched.launch(thread_id, "manual")}
+        # Serverless: the run lives as long as this request does.
+        run = await asyncio.to_thread(run_thread, db, llm, settings, thread_id, "manual")
+        return {"started": run is not None, "run": run}
 
     @api.post("/threads/{thread_id}/messages")
     def post_message(thread_id: str, body: NewMessage) -> dict:
@@ -282,10 +301,20 @@ def create_app(
 
     @api.get("/status")
     def status() -> dict:
-        return {"now": iso(now()), "running": sorted(sched.in_flight),
-                "auth": bool(settings.token)}
+        return {"now": iso(now()), "running": running_ids(), "auth": bool(settings.token),
+                "serverless": not run_scheduler}
 
     app.include_router(api, prefix="/api")
+
+    @app.get("/api/cron/tick")
+    async def cron_tick(request: Request) -> dict:
+        # Vercel Cron sends `Authorization: Bearer $CRON_SECRET`.
+        expected = f"Bearer {settings.cron_secret}"
+        if not settings.cron_secret or not hmac.compare_digest(
+            request.headers.get("authorization", ""), expected
+        ):
+            raise HTTPException(401, "bad cron secret")
+        return await asyncio.to_thread(tick_once, db, llm, settings)
 
     @app.get("/healthz")
     def healthz() -> dict:

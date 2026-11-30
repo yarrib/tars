@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
@@ -56,7 +57,9 @@ plan current; record decisions and open questions as findings of kind \
 answer from them would change the research a lot, ask -- at most one question \
 per run, and only if you can't infer or look it up.
 - Keep `notes` as your handoff to your future self: what you checked, \
-where, what to look at next time, items you are tracking (with item_keys).
+where, what to look at next time, items you are tracking (with item_keys). \
+Runs have a time budget and can be cut off between steps, so update notes \
+as you make progress, not only at the end.
 - End with a short plain-text summary of what changed this run."""
 
 CUSTOM_TOOLS: list[dict] = [
@@ -252,8 +255,17 @@ Do this run's work now."""
         tin = tout = 0
         summary = ""
         status, error = "ok", None
+        out_of_time = False
+        started = time.monotonic()
         try:
             for _ in range(self.s.max_turns):
+                if time.monotonic() - started > self.s.run_budget_seconds:
+                    # Serverless functions have a hard time limit. Stop
+                    # between turns; the notes carry the work to the next run.
+                    out_of_time = True
+                    summary = (summary + "\n\n" if summary else "") + (
+                        "(Paused at the run's time budget; continuing on the next run.)")
+                    break
                 res = self.llm.turn(system=system, messages=messages, tools=tools)
                 tin += res.input_tokens
                 tout += res.output_tokens
@@ -276,7 +288,9 @@ Do this run's work now."""
             log.exception("run %s failed", self.run_id)
             status, error = "error", f"{type(e).__name__}: {e}"
 
-        if not self.scheduled:
+        if out_of_time and not self.scheduled:
+            db.update_thread(self.thread["id"], next_run_at=iso())  # pick up next tick
+        elif not self.scheduled:
             if status == "error":
                 # Back off rather than hammer a failing thread.
                 db.update_thread(self.thread["id"], next_run_at=iso(now() + timedelta(hours=6)))
@@ -397,5 +411,15 @@ Do this run's work now."""
         return f"Next run in {hours:g}h."
 
 
-def run_thread(db: DB, llm: LLM, settings: Settings, thread_id: str, trigger: str = "manual") -> dict:
-    return Run(db, llm, settings, thread_id, trigger).execute()
+def run_thread(
+    db: DB, llm: LLM, settings: Settings, thread_id: str, trigger: str = "manual"
+) -> dict | None:
+    """Run a thread under a lease. Returns None if it is already running."""
+    # The lease outlives the budget by a margin: a turn already in flight
+    # when the budget expires still has to finish.
+    if not db.claim(thread_id, settings.run_budget_seconds + 600):
+        return None
+    try:
+        return Run(db, llm, settings, thread_id, trigger).execute()
+    finally:
+        db.release(thread_id)
