@@ -35,6 +35,7 @@ def worker() -> None:
     One long-lived process (e.g. a Vercel Daemon). The web app enqueues; this
     executes. Interrupted runs resume from their last checkpoint on restart.
     """
+    import os
     import signal
     import threading
 
@@ -43,12 +44,18 @@ def worker() -> None:
     from tars.durable import start_worker, stop_worker
     from tars.llm import LazyLLM
 
-    s = Settings.from_env()
-    runtime.configure(DB(s.database_url), LazyLLM(s), s)
-    start_worker(s)
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
+    s = Settings.from_env()
+    if s.serverless and not os.environ.get("DATABASE_URL"):
+        # On Vercel without a shared database, a private SQLite file here would
+        # silently diverge from the web app. Idle until configured + redeployed.
+        click.echo("DATABASE_URL is not set; the worker is idle until it is.", err=True)
+        stop.wait()
+        return
+    runtime.configure(DB(s.database_url), LazyLLM(s), s)
+    start_worker(s)
     stop.wait()
     stop_worker()
 
