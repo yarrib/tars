@@ -1,206 +1,113 @@
 # tars
 
-Like the robot from Interstellar, adaptable document processing on Databricks.
+A long-running research worker for shopping and project homework. You give it
+a one-line ask; it keeps working that thread in the background for days or
+weeks, learning what you actually want as it goes.
 
-`tars` is a config-driven framework for ingesting, routing, classifying,
-and parsing documents on Databricks. Pipelines are declared in YAML, not
-code; the four moving parts (sources, classifiers, parsers, sinks) are all
-plugins, so extending the system means writing a small Python class and
-declaring it in config -- not forking the framework.
+- *"Keep an eye out for good trail running shoe deals."* An ongoing **watch**.
+  tars checks on a cadence, tracks price history per item, surfaces only what
+  clears the bar, and flags the rare thing worth acting on now.
+- *"Help me plan a built-in dining bench with storage."* A finite **project**.
+  tars researches designs, dimensions, materials, cut lists and costs, keeps a
+  living plan, and asks you the one question that matters (how wide is the nook?).
 
-- **Event-driven ingestion, serverless**: `tars` compiles your YAML config
-  into a serverless Databricks Lakeflow Declarative Pipeline -- Auto
-  Loader (`cloudFiles`) for document bytes landing in a Volume, or Zerobus
-  for low-latency metadata/event records. No cluster spec anywhere in the
-  generated bundle.
-- **Declarative pipeline builder**: each pipeline (`source -> classify ->
-  parse -> sink(s)`) is a YAML document; `tars generate-dlt` compiles it
-  to native `@dp.table` code and Databricks' own engine runs it.
-- **Document router, routes not jobs**: a shared classifier chain assigns
-  a `doc_type` to every incoming document and dispatches it to the
-  pipeline configured to handle that type. Adding a route in YAML adds a
-  table to the *same* generated pipeline -- it doesn't provision a new
-  Databricks Job or Pipeline, unless that pipeline opts in via
-  `deploy: {dedicated: true}`.
-- **AI parse doc**: structured field extraction via an LLM -- Databricks'
-  built-in `ai_parse_document()`/`ai_query()` SQL functions by default
-  (governed, columnar, no external API key), or a direct Anthropic call
-  when you need it (compiled to a pandas UDF).
-- **Plugin system**: sources, classifiers, parsers, and sinks are all
-  swappable; register your own via a Python entry point or declare one
-  directly in YAML (`plugins: [{name, python_path}]`).
+It is not an always-on chat assistant. It's closer to a researcher you hand
+tickets to.
 
-## Quick start (no Databricks required)
+## What makes it different from a scheduled prompt
 
-```bash
-pip install -e ".[dev]"
+A scheduled task re-runs the same prompt. tars keeps **state about you and
+about the work**, and every run starts from that:
 
-export TARS_LANDING_DIR=./data/landing
-export TARS_OUTPUT_DIR=./data/processed
-mkdir -p "$TARS_LANDING_DIR"
-echo "please pay 500 for consulting services" > "$TARS_LANDING_DIR/invoice_demo.txt"
-
-tars validate -c configs/examples/local
-tars run -c configs/examples/local --router
-```
-
-This runs entirely locally: `source.volume_listener` polls a directory,
-`classifier.rule_based` routes by filename, `parser.text` extracts plain
-text, and `sink.volume` writes one JSON record per document to
-`$TARS_OUTPUT_DIR`. See `configs/examples/databricks` for the
-production-shaped version (Auto Loader, Databricks AI Functions, Delta
-Lake sinks) and `databricks_bundle/` for the matching Asset Bundle.
-
-## Two execution engines, one config
-
-The same YAML config drives two different execution paths:
-
-- **`tars generate-dlt`** (primary, for Databricks) compiles the config
-  into a serverless Lakeflow Declarative Pipeline -- Databricks' own
-  engine handles orchestration, incremental state, and autoscaling. This
-  is what `databricks_bundle/` deploys.
-- **`tars run`** (the custom `PipelineRunner`) executes the same config
-  directly in a Python process. No cluster, no workspace -- this is the
-  local/offline dev-and-test path (what the Quick Start above uses, and
-  what the test suite exercises), and a fallback for source/sink plugins
-  that have no DLT codegen support.
-
-Not every plugin combination compiles to both engines identically --
-`classifier.databricks_ai`/`parser.databricks_ai` compile to native
-columnar SQL function calls under codegen, while `classifier.ai`/`parser.ai`
-(direct Anthropic) compile to a pandas UDF wrapping the same plugin class
-`tars run` uses. Both work under `tars run` regardless.
+| | Scheduled prompt | tars |
+|---|---|---|
+| What you want | Whatever's in the prompt | A **taste model**: beliefs with a source (you said it / tars inferred it), a confidence, and evidence |
+| Learning | None | Your 👍/👎/dismiss/bought (and optional "what was off?") are logged as signals; a **reflect** step turns patterns into belief changes |
+| Inferred guesses | Silent | Shown to you as *"tars thinks you…"*. Confirm or reject. Rejected beliefs are never re-inferred |
+| Repeats | Same results every run | Dedupe by `item_key`; a re-surface needs a real price drop, and disliked items need 15%+ off |
+| Prices | Point-in-time | Price history per item across runs |
+| Continuity | Transcript or nothing | Per-thread plan + handoff notes the agent writes for its next run |
+| Urgency | Everything is a notification | `must_act` is reserved for time-limited, strong-fit, genuinely good prices. Everything else waits in the inbox |
+| Cadence | Fixed | The agent can pull a watch sooner (e.g. before a sale), within a floor you control |
 
 ## Architecture
 
 ```
-                 ┌──────────────────────────┐
-  events/API ──▶ │  Source (plugin)         │
-                 └────────────┬─────────────┘
-                              ▼
-                 ┌──────────────────────────┐
-                 │  Router                  │
-                 │  classifier chain assigns│
-                 │  doc_type, routes.yaml   │
-                 │  resolves a pipeline     │
-                 └────────────┬─────────────┘
-                              ▼
-         ┌───────────────────────────────────────┐
-         │  Pipeline (per doc_type)               │
-         │  extra classifiers -> Parser -> Sinks  │
-         └───────────────────────────────────────┘
+  PWA (vanilla JS, installable)          FastAPI  ──  SQLite
+  Inbox · Threads · Taste · Activity       │
+                                           ├── intake      one-line ask → thread, stated + inferred prefs, ≤2 questions
+                                           ├── scheduler   wakes due threads, runs reflection
+                                           ├── agent       bounded Claude loop per run:
+                                           │                 web_search / web_fetch (server-side)
+                                           │                 record_finding, get_price_history, update_thread,
+                                           │                 propose_preference, ask_user, schedule
+                                           └── taste       prefs table + reflect(signals) → belief changes
 ```
 
-Under `tars generate-dlt`, the Source+Router+every non-dedicated Pipeline
-above compile into *one* generated file (one Lakeflow pipeline): Source
-becomes a bronze `@dp.table`, the Router's classifier chain becomes a
-`doc_type` column on a classified `@dp.table`, and each Pipeline becomes
-a gold `@dp.table` filtered to its `doc_type`(s). A pipeline doesn't need
-to be reached through the router at all -- give it its own `source` and
-it's compiled as its own standalone pipeline/file instead (or run it
-directly with `tars run --pipeline NAME` under the local runner).
+- `src/tars/agent.py`: one run. Context = thread state + taste model + your
+  reactions + prior findings + conversation. Runs are fresh and bounded; memory
+  lives in state tars keeps on purpose, not in a replayed transcript.
+- `src/tars/taste.py`: the taste model and reflection.
+- `src/tars/intake.py`: turns a vague ask into a scoped thread.
+- `src/tars/llm.py`: the only module that calls the Claude API (Opus 5.5,
+  adaptive thinking, streaming, server-side refusal fallback). Everything else
+  talks to a small `LLM` protocol, which tests replace with a scripted fake.
 
-### Config layout
-
-A `tars` config is one YAML file or a directory of them (merged before
-validation):
-
-```
-configs/examples/local/
-  plugins.yaml          # custom plugin registrations (optional)
-  router.yaml            # source + classifiers + routes + default_pipeline
-  pipelines/
-    invoice_pipeline.yaml
-    contract_pipeline.yaml
-    unclassified_pipeline.yaml
-```
-
-`${ENV_VAR}` and `${ENV_VAR:-default}` are interpolated from the process
-environment anywhere in the YAML, so the same config works across
-dev/staging/prod by swapping environment variables, not files.
-
-### Plugin kinds
-
-| Kind         | Contract                                   | Built-ins |
-|--------------|---------------------------------------------|-----------|
-| `source.*`     | `discover(context) -> Iterator[Document]`  | `source.autoloader` (Auto Loader, **recommended for document bytes**), `source.zerobus` (low-latency metadata/event records, not raw file content -- see its docstring), `source.volume_listener` (poll a directory / UC Volume, local-runner only), `source.api` (push/webhook, local-runner only) |
-| `classifier.*` | `classify(document, context) -> str \| None` | `classifier.rule_based` (extension/filename/mime rules), `classifier.databricks_ai` (**recommended**, native `ai_classify()`), `classifier.ai` (direct Anthropic, compiles to a pandas UDF under codegen) |
-| `parser.*`     | `parse(document, context) -> dict`         | `parser.text` (passthrough), `parser.databricks_ai` (**recommended**, native `ai_parse_document()` + `ai_query()`), `parser.ai` (direct Anthropic tool-use, compiles to a pandas UDF under codegen) |
-| `sink.*`       | `write(document, context) -> None`         | `sink.delta` (Delta Lake table, **the real DLT codegen sink**), `sink.volume` (JSON files on a Volume/local dir -- local-runner only; under codegen it falls back to a plain Delta table with a warning, since DLT can't write arbitrary files) |
-
-`source.autoloader`/`source.zerobus` and `classifier.databricks_ai`/
-`parser.databricks_ai` are the only plugins with `tars generate-dlt`
-codegen support beyond the Anthropic-direct UDF path; anything else runs
-under `tars run` (the local `PipelineRunner`) only.
-
-Full plugin list for your environment (including any custom ones declared
-in config): `tars list-plugins -c <config>`.
-
-## CLI
-
-```
-tars validate -c <config>                    # load + build every pipeline, no execution
-tars list-plugins [--kind source|classifier|parser|sink]
-tars generate-dlt -c <config> -o <dir>        # compile to Lakeflow Declarative Pipeline source (primary, Databricks)
-tars run -c <config> --pipeline NAME          # run one self-contained pipeline (local/offline)
-tars run -c <config> --router                 # run router-driven ingestion (local/offline)
-tars init pipeline NAME [-o DIR]              # scaffold a new pipeline YAML
-```
-
-## Writing a plugin
-
-Subclass the relevant base class in `tars.plugins.base` and implement one
-method. Example classifier:
-
-```python
-# my_org/tars_plugins.py
-from tars.plugins.base import Classifier
-
-class KeywordClassifier(Classifier):
-    def classify(self, document, context):
-        if b"purchase order" in (document.content or b"").lower():
-            return "purchase_order"
-        return None
-```
-
-Register it either as a Python entry point (for a package you distribute)
-or directly in your config (for a plugin that lives in your own repo):
-
-```yaml
-plugins:
-  - name: classifier.keyword
-    python_path: my_org.tars_plugins.KeywordClassifier
-```
-
-Then reference it like any built-in: `classifier: {name: classifier.keyword}`.
-See `docs/plugin-development.md` for the full guide.
-
-## Databricks deployment
-
-`databricks_bundle/` is a Databricks Asset Bundle deploying the generated
-Lakeflow Declarative Pipeline, serverless throughout, plus a thin Job that
-triggers it on file arrival in a Unity Catalog Volume:
+## Run it
 
 ```bash
-tars generate-dlt -c configs/examples/databricks -o databricks_bundle/generated
-cd databricks_bundle
-databricks bundle deploy -t dev
-databricks bundle run -t dev tars_ingestion_job
+pip install -e ".[dev]"
+export ANTHROPIC_API_KEY=...        # or `ant auth login`
+export TARS_TOKEN=$(openssl rand -hex 16)   # required if reachable from the internet
+tars serve --host 0.0.0.0 --port 8000
 ```
 
-Regenerate (`tars generate-dlt`) whenever the config changes, then
-redeploy. It targets `configs/examples/databricks` by default -- point
-`var.config_path` (and the `catalog`/`schema` variables) at your own
-config for a real deployment. Adding a pipeline that's reachable via
-`router.routes`/`default_pipeline` adds a table to the existing
-`tars_pipeline` resource; only pipelines marked `deploy: {dedicated: true}`
-get their own generated file and need their own resource block in
-`resources/pipeline.yml`.
+Open it on your phone and "Add to Home Screen". Paste the token under ⚙︎.
 
-## Development
+CLI without the UI:
 
 ```bash
-pip install -e ".[dev,ai,api]"   # add `databricks` for pyspark locally
+tars new "find me some good trail shoe deals, I'm a 10.5 wide"
+tars list
+tars run th_abc123
+```
+
+### Settings (env vars)
+
+| Var | Default | |
+|---|---|---|
+| `TARS_DB` | `data/tars.db` | SQLite path. Put it on a persistent volume |
+| `TARS_TOKEN` | *(empty)* | Bearer token for `/api`. Empty = no auth (local only) |
+| `TARS_MODEL` | `claude-opus-5-5` | Research model |
+| `TARS_FAST_MODEL` | = `TARS_MODEL` | Intake + reflection |
+| `TARS_EFFORT` | `high` | Effort for research runs |
+| `TARS_MAX_TURNS` / `TARS_MAX_SEARCHES` / `TARS_MAX_FETCHES` | 24 / 12 / 16 | Per-run guardrails |
+| `TARS_MIN_CADENCE_HOURS` | 4 | Floor on how often a watch can run |
+| `TARS_AUTO_ACCEPT` | 0.8 | Inferred beliefs at or above this go active without asking |
+| `TARS_TICK_SECONDS` / `TARS_MAX_CONCURRENT` | 60 / 2 | Scheduler |
+
+### Deploying
+
+It's one long-lived process (the scheduler runs in it) plus a SQLite file, so it
+needs an always-on container with a volume, not a serverless function. Azure
+Container Apps with `minReplicas: 1` and an Azure Files mount for `TARS_DB` fits.
+Keep it at **one replica** so two schedulers don't race.
+
+## Tests
+
+```bash
 pytest
 ruff check src tests
 ```
+
+No network or API key needed: the agent loop, intake, reflection, scheduler and
+API all run against a scripted fake LLM.
+
+## Roadmap
+
+- Web Push for `must_act` items (VAPID + `pywebpush`), so you're only pinged
+  when it's worth it.
+- Merchant-specific price adapters (structured data / affiliate APIs) to reduce
+  reliance on page fetches.
+- Email ingestion (order confirmations → automatic "bought" signals).
+- Export a project thread's plan as a doc / shopping list.

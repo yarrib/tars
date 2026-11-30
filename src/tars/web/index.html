@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>tars</title>
+  <meta name="description" content="Long-running shopping and project research that learns your taste.">
+  <meta name="theme-color" content="#0f1115" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="top">
+    <a href="#/" class="brand" aria-label="tars home">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><rect x="3" y="2" width="4" height="20" rx="1"/><rect x="8" y="2" width="4" height="20" rx="1"/><rect x="13" y="2" width="4" height="20" rx="1"/><rect x="18" y="2" width="3" height="20" rx="1"/></svg>
+      <span>tars</span>
+    </a>
+    <span id="pulse" class="pulse" hidden title="Working">working</span>
+    <button id="settingsBtn" class="ghost icon" aria-label="Settings">⚙︎</button>
+  </header>
+
+  <main id="view" aria-live="polite"></main>
+
+  <nav class="tabs" aria-label="Main">
+    <a href="#/" data-tab="inbox">Inbox</a>
+    <a href="#/threads" data-tab="threads">Threads</a>
+    <a href="#/taste" data-tab="taste">Taste</a>
+    <a href="#/activity" data-tab="activity">Activity</a>
+  </nav>
+
+  <dialog id="settings">
+    <form method="dialog" class="stack">
+      <h2>Settings</h2>
+      <label>Access token
+        <input id="tokenInput" type="password" autocomplete="off" placeholder="TARS_TOKEN from the server">
+      </label>
+      <p class="muted small">Stored on this device only.</p>
+      <div class="row end">
+        <button value="cancel" class="ghost">Cancel</button>
+        <button id="saveToken" value="save">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/app.js" type="module"></script>
+</body>
+</html>
