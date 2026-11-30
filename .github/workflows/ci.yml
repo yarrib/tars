@@ -23,13 +23,16 @@ jobs:
           --health-cmd "pg_isready -U tars" --health-interval 5s
           --health-timeout 5s --health-retries 10
     env:
-      # Every test runs on SQLite and, with this set, on Postgres too.
+      # Every test runs on SQLite and, with these set, on Postgres too
+      # (app tables in one database, the DBOS system database in another).
       TARS_TEST_DATABASE_URL: postgresql://tars:tars@localhost:5432/tars_test
+      TARS_TEST_DBOS_URL: postgresql://tars:tars@localhost:5432/tars_dbos
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - run: PGPASSWORD=tars psql -h localhost -U tars -d tars_test -c "CREATE DATABASE tars_dbos"
       - run: pip install -e ".[dev]"
       - run: ruff check src tests main.py
       - run: pytest --cov=tars --cov-report=term-missing

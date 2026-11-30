@@ -2,23 +2,23 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from tars import runtime
 from tars.db import DB
 from tars.llm import TurnResult
 from tars.settings import Settings
 
 
-def text(t: str) -> SimpleNamespace:
-    return SimpleNamespace(type="text", text=t)
+def text(t: str) -> dict:
+    return {"type": "text", "text": t}
 
 
-def tool(name: str, **inp: Any) -> SimpleNamespace:
+def tool(name: str, **inp: Any) -> dict:
     tool.n += 1
-    return SimpleNamespace(type="tool_use", name=name, input=inp, id=f"tu_{tool.n}")
+    return {"type": "tool_use", "name": name, "input": inp, "id": f"tu_{tool.n}"}
 
 
 tool.n = 0
@@ -39,9 +39,9 @@ class FakeLLM:
         step = self.turns.pop(0) if self.turns else [text("done")]
         if callable(step):
             step = step(messages)
-        uses = [b for b in step if b.type == "tool_use"]
+        uses = [b for b in step if b["type"] == "tool_use"]
         return TurnResult(content=step, stop_reason="tool_use" if uses else "end_turn",
-                          input_tokens=100, output_tokens=20, tool_uses=uses)
+                          input_tokens=100, output_tokens=20)
 
     def structured(self, *, system, prompt, schema):
         self.structured_calls.append({"system": system, "prompt": prompt, "schema": schema})
@@ -51,8 +51,7 @@ class FakeLLM:
 
 @pytest.fixture
 def settings() -> Settings:
-    return Settings(database_url=":memory:", min_cadence_hours=4.0, auto_accept_confidence=0.8,
-                    run_budget_seconds=60.0)
+    return Settings(database_url=":memory:", min_cadence_hours=4.0, auto_accept_confidence=0.8)
 
 
 PG_URL = os.environ.get("TARS_TEST_DATABASE_URL")
@@ -80,3 +79,25 @@ def make_thread(db) -> Callable[..., dict]:
                     "domain": "footwear", "cadence_hours": 24.0}
         return db.create_thread(**{**base, **kw})
     return make
+
+
+@pytest.fixture
+def use(db, settings) -> Callable[[FakeLLM], FakeLLM]:
+    """Point the process runtime (what agent operations act on) at this test's
+    database and a scripted LLM."""
+
+    def configure(llm: FakeLLM) -> FakeLLM:
+        runtime.configure(db, llm, settings)
+        return llm
+
+    configure(FakeLLM())
+    return configure
+
+
+class FakeEnqueuer:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    def enqueue(self, thread_id: str, trigger: str) -> bool:
+        self.calls.append((thread_id, trigger))
+        return True

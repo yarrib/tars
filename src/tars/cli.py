@@ -20,12 +20,37 @@ def cli() -> None:
 @click.option("--host", default="127.0.0.1")
 @click.option("--port", default=8000, type=int)
 def serve(host: str, port: int) -> None:
-    """Run the API, PWA, and background scheduler."""
+    """Run the API and PWA, with the durable worker in the same process."""
     import uvicorn
 
     from tars.api import create_app
 
     uvicorn.run(create_app(), host=host, port=port)
+
+
+@cli.command()
+def worker() -> None:
+    """Run the durable worker: queued research runs, the schedule, recovery.
+
+    One long-lived process (e.g. a Vercel Daemon). The web app enqueues; this
+    executes. Interrupted runs resume from their last checkpoint on restart.
+    """
+    import signal
+    import threading
+
+    from tars import runtime
+    from tars.db import DB
+    from tars.durable import start_worker, stop_worker
+    from tars.llm import LazyLLM
+
+    s = Settings.from_env()
+    runtime.configure(DB(s.database_url), LazyLLM(s), s)
+    start_worker(s)
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    stop.wait()
+    stop_worker()
 
 
 @cli.command()
@@ -44,13 +69,15 @@ def new(request: str) -> None:
 @cli.command()
 @click.argument("thread_id")
 def run(thread_id: str) -> None:
-    """Run one thread now, in the foreground."""
+    """Run one thread now, in the foreground (not durable; for debugging)."""
+    from tars import runtime
     from tars.agent import run_thread
     from tars.db import DB
     from tars.llm import AnthropicLLM
 
     s = Settings.from_env()
-    r = run_thread(DB(s.database_url), AnthropicLLM(s), s, thread_id, "manual")
+    runtime.configure(DB(s.database_url), AnthropicLLM(s), s)
+    r = run_thread(thread_id, "manual")
     click.echo(json.dumps(r, indent=2))
 
 

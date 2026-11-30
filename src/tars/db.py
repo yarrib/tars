@@ -30,7 +30,6 @@ CREATE TABLE IF NOT EXISTS threads (
     status        TEXT NOT NULL DEFAULT 'active',  -- active | paused | done
     cadence_hours REAL,                     -- NULL = run only on demand
     next_run_at   TEXT,
-    claimed_until TEXT,                     -- run lease; see DB.claim
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL
 );
@@ -247,25 +246,6 @@ class DB:
         sets = ", ".join(f"{k} = ?" for k in fields)
         self.exec(f"UPDATE {table} SET {sets} WHERE id = ?", *fields.values(), id_)
 
-    # -- run leases -----------------------------------------------------
-
-    def claim(self, thread_id: str, seconds: float) -> bool:
-        """Take a lease on a thread so overlapping cron ticks, a "look now"
-        tap, or a second instance can't run it twice at once."""
-        t = now()
-        return self.exec(
-            "UPDATE threads SET claimed_until = ? WHERE id = ? "
-            "AND (claimed_until IS NULL OR claimed_until < ?)",
-            iso(t + timedelta(seconds=seconds)), thread_id, iso(t),
-        ) == 1
-
-    def release(self, thread_id: str) -> None:
-        self.exec("UPDATE threads SET claimed_until = NULL WHERE id = ?", thread_id)
-
-    def is_claimed(self, thread_id: str) -> bool:
-        r = self.one("SELECT claimed_until FROM threads WHERE id = ?", thread_id)
-        return bool(r and r["claimed_until"] and r["claimed_until"] > iso())
-
     # -- threads --------------------------------------------------------
 
     def create_thread(self, **fields: Any) -> dict:
@@ -295,9 +275,8 @@ class DB:
     def due_threads(self, at: datetime | None = None) -> list[dict]:
         return self.all(
             "SELECT * FROM threads WHERE status = 'active' AND next_run_at IS NOT NULL "
-            "AND next_run_at <= ? AND (claimed_until IS NULL OR claimed_until < ?) "
-            "ORDER BY next_run_at",
-            iso(at), iso(at),
+            "AND next_run_at <= ? ORDER BY next_run_at",
+            iso(at),
         )
 
     def schedule_next(self, thread: dict, hours: float | None = None) -> None:

@@ -2,10 +2,15 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
     "main.py": {
-      "maxDuration": 300
+      "maxDuration": 60
     }
   },
-  "crons": [
-    { "path": "/api/cron/tick", "schedule": "17 13 * * *" }
-  ]
+  "daemons": {
+    "worker": {
+      "root": "./",
+      "entrypoint": "Dockerfile",
+      "instances": { "iad1": 1 },
+      "terminationGracePeriodSeconds": 60
+    }
+  }
 }

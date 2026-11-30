@@ -16,6 +16,7 @@ dependencies = [
   "pydantic>=2.4",
   "click>=8.1",
   "psycopg[binary]>=3.2",
+  "dbos>=3.7,<4",
 ]
 
 [project.optional-dependencies]

@@ -5,7 +5,7 @@ from tars.api import create_app
 from tars.intake import Intake
 from tars.settings import Settings
 
-from .conftest import FakeLLM
+from .conftest import FakeEnqueuer, FakeLLM
 
 
 @pytest.fixture
@@ -13,7 +13,7 @@ def client(db):
     llm = FakeLLM(structured_out={"Intake": Intake(
         title="Bench", kind="project", domain="woodworking", goal="g", cadence_hours=None,
         stated_prefs=[], inferred_prefs=[], questions=["How wide is the nook?"], plan="- a")})
-    app = create_app(Settings(database_url=":memory:"), db=db, llm=llm, run_scheduler=False)
+    app = create_app(Settings(database_url=":memory:"), db=db, llm=llm, enqueuer=FakeEnqueuer())
     with TestClient(app) as c:
         yield c
 
@@ -25,6 +25,9 @@ def test_thread_lifecycle(client, db):
     assert inbox["questions"][0]["body"] == "How wide is the nook?"
 
     client.post(f"/api/threads/{t['id']}/messages", json={"body": "72 inches"})
+    calls = client.app.state.enqueuer.calls
+    assert calls == [(t["id"], "manual"), (t["id"], "reply")]
+    assert client.post(f"/api/threads/{t['id']}/run").json() == {"queued": True}
     assert client.get("/api/inbox").json()["questions"] == []
     sig = db.one("SELECT * FROM signals WHERE kind = 'reply'")
     assert "72 inches" in sig["payload"] and "How wide" in sig["payload"]
@@ -57,7 +60,7 @@ def test_pref_endpoints(client):
 
 def test_auth_required_when_token_set(db):
     app = create_app(Settings(database_url=":memory:", token="s3cret"), db=db, llm=FakeLLM(),
-                     run_scheduler=False)
+                     enqueuer=FakeEnqueuer())
     with TestClient(app) as c:
         assert c.get("/api/threads").status_code == 401
         assert c.get("/api/threads", headers={"authorization": "Bearer s3cret"}).status_code == 200

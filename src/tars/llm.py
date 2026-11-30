@@ -6,7 +6,7 @@ scripted fake and nothing else needs to know about the SDK.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
 
 from pydantic import BaseModel
@@ -20,17 +20,12 @@ T = TypeVar("T", bound=BaseModel)
 class TurnResult:
     """One assistant turn, normalized."""
 
-    content: list[Any]  # content blocks, passed back verbatim on the next request
+    # Content blocks as plain dicts, passed back verbatim on the next request.
+    # Plain data so a durable executor can checkpoint a turn and replay it.
+    content: list[dict]
     stop_reason: str
     input_tokens: int = 0
     output_tokens: int = 0
-    tool_uses: list[Any] = field(default_factory=list)  # client tool_use blocks only
-
-    @property
-    def text(self) -> str:
-        return "\n".join(
-            getattr(b, "text", "") for b in self.content if getattr(b, "type", "") == "text"
-        ).strip()
 
 
 class LLM(Protocol):
@@ -74,11 +69,10 @@ class AnthropicLLM:
         ) as stream:
             msg = stream.get_final_message()
         return TurnResult(
-            content=list(msg.content),
+            content=[b.to_dict() for b in msg.content],
             stop_reason=msg.stop_reason or "end_turn",
             input_tokens=msg.usage.input_tokens or 0,
             output_tokens=msg.usage.output_tokens or 0,
-            tool_uses=[b for b in msg.content if b.type == "tool_use"],
         )
 
     def structured(self, *, system: str, prompt: str, schema: type[T]) -> T:

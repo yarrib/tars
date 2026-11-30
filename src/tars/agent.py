@@ -1,6 +1,11 @@
 """One research run on one thread.
 
-A run is a fresh, bounded agent loop. Continuity between runs does not come
+A run is a fresh, bounded agent loop, written as a sequence of named
+operations (``OPS``): start, model turn, tool call, finish. ``research_loop``
+drives them through a ``step`` function. Called plainly, that's an ordinary
+loop; under DBOS (see ``durable.py``) every operation is a checkpointed step,
+so a run interrupted by a crash or redeploy resumes from its last finished
+step instead of starting over. Continuity between runs does not come
 from replaying transcripts; it comes from state tars keeps on purpose: the
 thread's plan and notes, findings already reported (and how you reacted),
 price history, the conversation, and the taste model. That keeps every run
@@ -11,14 +16,13 @@ from __future__ import annotations
 
 import json
 import logging
-import time
 from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 
-from tars import taste
+from tars import runtime, taste
 from tars.db import DB, iso, new_id, now
-from tars.llm import LLM, web_tools
+from tars.llm import web_tools
 from tars.settings import Settings
 
 log = logging.getLogger(__name__)
@@ -58,8 +62,7 @@ answer from them would change the research a lot, ask -- at most one question \
 per run, and only if you can't infer or look it up.
 - Keep `notes` as your handoff to your future self: what you checked, \
 where, what to look at next time, items you are tracking (with item_keys). \
-Runs have a time budget and can be cut off between steps, so update notes \
-as you make progress, not only at the end.
+Update notes as you make progress, not only at the end.
 - End with a short plain-text summary of what changed this run."""
 
 CUSTOM_TOOLS: list[dict] = [
@@ -163,26 +166,17 @@ CUSTOM_TOOLS: list[dict] = [
 ]
 
 
-class Run:
-    def __init__(self, db: DB, llm: LLM, settings: Settings, thread_id: str, trigger: str):
-        self.db, self.llm, self.s = db, llm, settings
-        self.thread = db.thread(thread_id)
-        if not self.thread:
-            raise KeyError(thread_id)
-        self.trigger = trigger
-        self.run_id = new_id("r")
-        self.scheduled = False
-        self.recorded: list[str] = []
-        self.handlers: dict[str, Callable[[dict], Any]] = {
-            "record_finding": self._record_finding,
-            "get_price_history": self._price_history,
-            "update_thread": self._update_thread,
-            "propose_preference": self._propose_preference,
-            "ask_user": self._ask_user,
-            "schedule": self._schedule,
-        }
+class ThreadOps:
+    """Context building and tool handlers for one thread within one run."""
 
-    # -- context ----------------------------------------------------------
+    def __init__(self, db: DB, settings: Settings, thread_id: str, run_id: str, trigger: str = ""):
+        self.db, self.s, self.run_id, self.trigger = db, settings, run_id, trigger
+        t = db.thread(thread_id)
+        if not t:
+            raise KeyError(thread_id)
+        self.thread = t
+        self.scheduled = False
+        self.tool_use_id = ""
 
     def context(self) -> str:
         t = self.thread
@@ -240,89 +234,35 @@ Last successful run: {last_run['started_at'] if last_run else 'never'}
 
 Do this run's work now."""
 
-    # -- loop -------------------------------------------------------------
+    # -- tools --------------------------------------------------------------
 
-    def execute(self) -> dict:
-        db = self.db
-        db.insert("runs", {
-            "id": self.run_id, "thread_id": self.thread["id"], "trigger": self.trigger,
-            "status": "running", "summary": "", "input_tokens": 0, "output_tokens": 0,
-            "started_at": iso(),
-        })
-        system = [{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}}]
-        tools = web_tools(self.s.max_searches, self.s.max_fetches) + CUSTOM_TOOLS
-        messages: list[dict] = [{"role": "user", "content": self.context()}]
-        tin = tout = 0
-        summary = ""
-        status, error = "ok", None
-        out_of_time = False
-        started = time.monotonic()
-        try:
-            for _ in range(self.s.max_turns):
-                if time.monotonic() - started > self.s.run_budget_seconds:
-                    # Serverless functions have a hard time limit. Stop
-                    # between turns; the notes carry the work to the next run.
-                    out_of_time = True
-                    summary = (summary + "\n\n" if summary else "") + (
-                        "(Paused at the run's time budget; continuing on the next run.)")
-                    break
-                res = self.llm.turn(system=system, messages=messages, tools=tools)
-                tin += res.input_tokens
-                tout += res.output_tokens
-                messages.append({"role": "assistant", "content": res.content})
-                if res.text:
-                    summary = res.text
-                if res.stop_reason == "pause_turn":
-                    continue  # server-side search loop paused; resend to resume
-                if res.stop_reason == "tool_use" and res.tool_uses:
-                    messages.append({"role": "user", "content": [
-                        self._call(b) for b in res.tool_uses
-                    ]})
-                    continue
-                if res.stop_reason == "refusal":
-                    status, error = "error", "model declined this request"
-                break
-            else:
-                summary = summary or "Stopped at the turn limit; notes carry the progress."
-        except Exception as e:
-            log.exception("run %s failed", self.run_id)
-            status, error = "error", f"{type(e).__name__}: {e}"
-
-        if out_of_time and not self.scheduled:
-            db.update_thread(self.thread["id"], next_run_at=iso())  # pick up next tick
-        elif not self.scheduled:
-            if status == "error":
-                # Back off rather than hammer a failing thread.
-                db.update_thread(self.thread["id"], next_run_at=iso(now() + timedelta(hours=6)))
-            else:
-                db.schedule_next(self.thread)
-        db.exec(
-            "UPDATE messages SET answered = 1 WHERE thread_id = ? AND role = 'user'",
-            self.thread["id"],
-        )
-        db.update("runs", self.run_id, {
-            "status": status, "summary": summary, "error": error,
-            "input_tokens": tin, "output_tokens": tout, "finished_at": iso(),
-        })
-        return db.one("SELECT * FROM runs WHERE id = ?", self.run_id)
-
-    def _call(self, block: Any) -> dict:
-        name, inp, bid = block.name, dict(block.input or {}), block.id
-        handler = self.handlers.get(name)
+    def call(self, name: str, inp: dict, tool_use_id: str) -> dict:
+        handlers: dict[str, Callable[[dict], Any]] = {
+            "record_finding": self._record_finding,
+            "get_price_history": self._price_history,
+            "update_thread": self._update_thread,
+            "propose_preference": self._propose_preference,
+            "ask_user": self._ask_user,
+            "schedule": self._schedule,
+        }
+        self.tool_use_id = tool_use_id
+        handler = handlers.get(name)
         try:
             if not handler:
                 raise ValueError(f"unknown tool {name}")
             out = handler(inp)
-            return {"type": "tool_result", "tool_use_id": bid,
+            return {"type": "tool_result", "tool_use_id": tool_use_id,
                     "content": out if isinstance(out, str) else json.dumps(out)}
-        except Exception as e:  # noqa: BLE001 -- report back to the model
-            return {"type": "tool_result", "tool_use_id": bid, "is_error": True,
+        except Exception as e:  # noqa: BLE001 -- any failure goes back to the model as a tool error
+            return {"type": "tool_result", "tool_use_id": tool_use_id, "is_error": True,
                     "content": f"{type(e).__name__}: {e}"}
-
-    # -- tool handlers ----------------------------------------------------
 
     def _record_finding(self, i: dict) -> str:
         tid = self.thread["id"]
+        # Deterministic id: if this step is re-run after a crash, don't record twice.
+        fid = f"f_{self.tool_use_id}" if self.tool_use_id else new_id("f")
+        if self.db.one("SELECT id FROM findings WHERE id = ?", fid):
+            return f"Recorded {fid}."
         key = (i.get("item_key") or "").strip().lower() or None
         price = i.get("price")
         note = ""
@@ -348,14 +288,13 @@ Do this run's work now."""
                     return f"Not recorded: price rose from {prev['price']} to {price}; logged."
                 note = f" (down from {prev['price']})"
         f = self.db.add_finding(
-            thread_id=tid, run_id=self.run_id, kind=i["kind"], title=i["title"] + note,
+            id=fid, thread_id=tid, run_id=self.run_id, kind=i["kind"], title=i["title"] + note,
             url=i.get("url"), merchant=i.get("merchant"), price=price,
             currency=i.get("currency"), item_key=key, why=i.get("why", ""),
             tradeoffs=i.get("tradeoffs", ""),
             score=float(min(max(i.get("score", 0.5), 0.0), 1.0)),
             must_act=1 if i.get("must_act") else 0, expires_at=i.get("expires_at"),
         )
-        self.recorded.append(f["id"])
         return f"Recorded {f['id']}{note}."
 
     def _price_history(self, i: dict) -> list[dict] | str:
@@ -411,15 +350,107 @@ Do this run's work now."""
         return f"Next run in {hours:g}h."
 
 
-def run_thread(
-    db: DB, llm: LLM, settings: Settings, thread_id: str, trigger: str = "manual"
-) -> dict | None:
-    """Run a thread under a lease. Returns None if it is already running."""
-    # The lease outlives the budget by a margin: a turn already in flight
-    # when the budget expires still has to finish.
-    if not db.claim(thread_id, settings.run_budget_seconds + 600):
-        return None
+# ---------------------------------------------------------------------------
+# Operations. Each takes and returns plain data, so a durable executor can
+# checkpoint its output and replay it instead of re-running it.
+
+
+def op_start(thread_id: str, trigger: str, run_id: str) -> str:
+    """Record the run (idempotently) and build the opening context."""
+    db, s = runtime.db(), runtime.settings()
+    ops = ThreadOps(db, s, thread_id, run_id, trigger)
+    if not db.one("SELECT id FROM runs WHERE id = ?", run_id):
+        db.insert("runs", {
+            "id": run_id, "thread_id": thread_id, "trigger": trigger, "status": "running",
+            "summary": "", "input_tokens": 0, "output_tokens": 0, "started_at": iso(),
+        })
+    return ops.context()
+
+
+def op_turn(messages: list[dict]) -> dict:
+    s = runtime.settings()
+    system = [{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}}]
+    tools = web_tools(s.max_searches, s.max_fetches) + CUSTOM_TOOLS
+    res = runtime.llm().turn(system=system, messages=messages, tools=tools)
+    return {"content": res.content, "stop_reason": res.stop_reason,
+            "input_tokens": res.input_tokens, "output_tokens": res.output_tokens}
+
+
+def op_tool(thread_id: str, run_id: str, name: str, inp: dict, tool_use_id: str) -> dict:
+    ops = ThreadOps(runtime.db(), runtime.settings(), thread_id, run_id)
+    result = ops.call(name, inp, tool_use_id)
+    return {"result": result, "scheduled": ops.scheduled}
+
+
+def op_finish(thread_id: str, run_id: str, outcome: dict) -> dict:
+    db = runtime.db()
+    t = db.thread(thread_id)
+    if t and not outcome["scheduled"]:
+        if outcome["status"] == "error":
+            # Back off rather than hammer a failing thread.
+            db.update_thread(thread_id, next_run_at=iso(now() + timedelta(hours=6)))
+        else:
+            db.schedule_next(t)
+    db.exec("UPDATE messages SET answered = 1 WHERE thread_id = ? AND role = 'user'", thread_id)
+    db.update("runs", run_id, {
+        "status": outcome["status"], "summary": outcome["summary"], "error": outcome["error"],
+        "input_tokens": outcome["input_tokens"], "output_tokens": outcome["output_tokens"],
+        "finished_at": iso(),
+    })
+    return db.one("SELECT * FROM runs WHERE id = ?", run_id)
+
+
+OPS: dict[str, Callable[..., Any]] = {
+    "start": op_start, "turn": op_turn, "tool": op_tool, "finish": op_finish,
+}
+
+
+def direct(op: str, *args: Any) -> Any:
+    return OPS[op](*args)
+
+
+def _text(content: list[dict]) -> str:
+    return "\n".join(b.get("text", "") for b in content if b.get("type") == "text").strip()
+
+
+def research_loop(
+    thread_id: str, trigger: str, run_id: str, step: Callable[..., Any] = direct
+) -> dict:
+    """The agent loop. All side effects and nondeterminism go through ``step``."""
+    s = runtime.settings()
+    messages: list[dict] = [{"role": "user", "content": step("start", thread_id, trigger, run_id)}]
+    out = {"status": "ok", "summary": "", "error": None, "input_tokens": 0,
+           "output_tokens": 0, "scheduled": False}
     try:
-        return Run(db, llm, settings, thread_id, trigger).execute()
-    finally:
-        db.release(thread_id)
+        for _ in range(s.max_turns):
+            res = step("turn", messages)
+            out["input_tokens"] += res["input_tokens"]
+            out["output_tokens"] += res["output_tokens"]
+            messages.append({"role": "assistant", "content": res["content"]})
+            if text := _text(res["content"]):
+                out["summary"] = text
+            if res["stop_reason"] == "pause_turn":
+                continue  # server-side search loop paused; resend to resume
+            uses = [b for b in res["content"] if b.get("type") == "tool_use"]
+            if res["stop_reason"] == "tool_use" and uses:
+                results = []
+                for b in uses:
+                    r = step("tool", thread_id, run_id, b["name"], dict(b.get("input") or {}), b["id"])
+                    out["scheduled"] = out["scheduled"] or r["scheduled"]
+                    results.append(r["result"])
+                messages.append({"role": "user", "content": results})
+                continue
+            if res["stop_reason"] == "refusal":
+                out["status"], out["error"] = "error", "model declined this request"
+            break
+        else:
+            out["summary"] = out["summary"] or "Stopped at the turn limit; notes carry the progress."
+    except Exception as e:
+        log.exception("run %s failed", run_id)
+        out["status"], out["error"] = "error", f"{type(e).__name__}: {e}"
+    return step("finish", thread_id, run_id, out)
+
+
+def run_thread(thread_id: str, trigger: str = "manual") -> dict:
+    """Run a thread in the foreground, without durability (CLI, tests)."""
+    return research_loop(thread_id, trigger, new_id("r"))
